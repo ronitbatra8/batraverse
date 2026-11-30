@@ -546,7 +546,7 @@ function FilterPanel({
       aria-hidden={!open}
       inert={!open}
       className={cn(
-        "absolute right-0 top-2 z-40 w-full origin-top-right overflow-hidden rounded-3xl border backdrop-blur-2xl transition-all duration-300 ease-out",
+        "absolute right-0 top-2 z-40 w-full origin-top-right overflow-hidden rounded-3xl border backdrop-blur-2xl transition-[opacity,transform] duration-300 ease-out",
         open
           ? "visible translate-y-0 scale-100 opacity-100 duration-[420ms] ease-[cubic-bezier(0.34,1.36,0.64,1)]"
           : "invisible pointer-events-none translate-y-1 scale-[0.15] opacity-0",
