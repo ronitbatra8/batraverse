@@ -548,8 +548,8 @@ function FilterPanel({
       className={cn(
         "absolute right-0 top-2 z-40 w-full origin-top-right overflow-hidden rounded-3xl border backdrop-blur-2xl transition-all duration-300 ease-out",
         open
-          ? "translate-y-0 scale-100 opacity-100 duration-[420ms] ease-[cubic-bezier(0.34,1.36,0.64,1)]"
-          : "pointer-events-none translate-y-1 scale-[0.15] opacity-0",
+          ? "visible translate-y-0 scale-100 opacity-100 duration-[420ms] ease-[cubic-bezier(0.34,1.36,0.64,1)]"
+          : "invisible pointer-events-none translate-y-1 scale-[0.15] opacity-0",
         light
           ? "border-sapphire/30 bg-white/95 shadow-[0_0_0_1px_rgba(30,58,138,0.18),0_0_20px_-6px_rgba(30,58,138,0.35),0_40px_120px_-24px_rgba(15,23,42,0.35)]"
           : "border-gold/30 bg-[#0a0a0e]/95 shadow-[0_0_0_1px_rgba(212,175,55,0.20),0_0_22px_-6px_rgba(212,175,55,0.35),0_40px_120px_-24px_rgba(0,0,0,0.85)]"
@@ -734,13 +734,17 @@ function SearchContent() {
   const [recommend, setRecommend] = useState<UnifiedProduct[]>([]);
   const [dbStore, setDbStore] = useState<UnifiedProduct[]>([]);
   const [dbMart, setDbMart] = useState<UnifiedProduct[]>([]);
+  const [catalogLoaded, setCatalogLoaded] = useState(false);
+  /* Only fetch the full catalogue when it's actually needed: the empty search
+     page or a failed ranked search. A normal query uses the ranked API result. */
+  const [needCatalog, setNeedCatalog] = useState(false);
   const [mlResults, setMlResults] = useState<UnifiedProduct[] | null>(null);
   /* Which query `mlResults` belongs to — prevents stale results from a previous
      search being shown while a new one loads. */
   const [mlQuery, setMlQuery] = useState("");
   const [showScrollTop, setShowScrollTop] = useState(false);
   const [hideTabs, setHideTabs] = useState(false);
-  const [visibleCount, setVisibleCount] = useState(48);
+  const [visibleCount, setVisibleCount] = useState(24);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [filters, setFilters] = useState<FilterState>(EMPTY_FILTERS);
   /* Filters are staged in `draft` and only committed on Apply, so toggling an
@@ -748,12 +752,16 @@ function SearchContent() {
   const [draft, setDraft] = useState<FilterState>(EMPTY_FILTERS);
   const panelWrapRef = useRef<HTMLDivElement>(null);
   const lastScrollY = useRef(0);
+  const showScrollTopRef = useRef(false);
   const searchSeq = useRef(0);
   const sentinelRef = useRef<HTMLDivElement>(null);
   const heroRef = useRef<HTMLDivElement>(null);
   const navAnchorRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    /* Skip the no-op replace on first load; it forces an extra RSC request. */
+    const current = new URLSearchParams(window.location.search).get("q") || "";
+    if (current === activeQuery) return;
     const params = new URLSearchParams();
     if (activeQuery) params.set("q", activeQuery);
     router.replace(`/search${params.toString() ? `?${params}` : ""}`, { scroll: false });
@@ -763,7 +771,11 @@ function SearchContent() {
     const onScroll = () => {
       const y = window.scrollY;
       const diff = y - lastScrollY.current;
-      setShowScrollTop(y > 400);
+      const shouldShow = y > 400;
+      if (shouldShow !== showScrollTopRef.current) {
+        showScrollTopRef.current = shouldShow;
+        setShowScrollTop(shouldShow);
+      }
       if (Math.abs(diff) < 10) return;
       const anchor = navAnchorRef.current;
       const stickY = anchor ? anchor.getBoundingClientRect().top + y : Infinity;
@@ -789,13 +801,21 @@ function SearchContent() {
         const data: DbProduct[] = await martRes.json();
         if (Array.isArray(data)) setDbMart(data.map((p) => dbToUnified(p, "mart")));
       }
+      return storeRes.ok || martRes.ok;
     } catch {
-      // ignore
+      return false;
     }
   }, []);
 
-  // eslint-disable-next-line react-hooks/set-state-in-effect
-  useEffect(() => { fetchDb(); }, [fetchDb]);
+  const shouldLoadCatalog = !settleQuery || needCatalog;
+  useEffect(() => {
+    if (!shouldLoadCatalog || catalogLoaded) return;
+    let cancelled = false;
+    fetchDb().then((ok) => {
+      if (!cancelled && ok) setCatalogLoaded(true);
+    });
+    return () => { cancelled = true; };
+  }, [shouldLoadCatalog, catalogLoaded, fetchDb]);
 
   /* Ranked search: only fired for a submitted query. If the API is unreachable
      or slow we keep the instant client-side ranking below as the fallback. */
@@ -824,11 +844,13 @@ function SearchContent() {
           setMlQuery(q);
         } else {
           setMlResults(null);
+          setNeedCatalog(true);
         }
       })
       .catch(() => {
         if (searchSeq.current !== seq) return;
         setMlResults(null);
+        setNeedCatalog(true);
       })
       .finally(() => clearTimeout(timer));
     return () => {
@@ -843,9 +865,14 @@ function SearchContent() {
   }, [settleQuery]);
 
   /* Personalised recommendations: signals = recent views (localStorage) + past
-     searches + this query; the API adds the signed-in user's order history and
-     blends them in the ML service. */
+     searches; the API adds the signed-in user's order history. This shelf is
+     intentionally skipped while a query is active — ranked results already do
+     the ML work, and loading another 20 cards made searches feel sluggish. */
   useEffect(() => {
+    if (settleQuery) {
+      setRecommend([]);
+      return;
+    }
     const viewed = getRecentItems()
       .map((r) => r.id.replace(/^db-/, ""))
       .filter(Boolean)
@@ -853,7 +880,6 @@ function SearchContent() {
     const terms = getSearchHistory().slice(0, 8);
     const ctrl = new AbortController();
     const params = new URLSearchParams();
-    if (settleQuery) params.set("q", settleQuery);
     params.set("viewed", JSON.stringify(viewed));
     params.set("terms", JSON.stringify(terms));
     const token = getAuth("bt-token");
@@ -885,34 +911,42 @@ function SearchContent() {
     return [...dbStore, ...dbMart];
   }, [dbStore, dbMart]);
 
+  const clientFiltered = useMemo(() => rankByQuery(allProducts.filter((p) => p.inStock), activeQuery), [allProducts, activeQuery]);
+
+  /* Prefer ranked API results, but only when they belong to the query currently
+     shown. Until then (or if the API is down) the instant client ranking stands. */
+  const baseFiltered = mlQuery === activeQuery.trim() && mlResults ? mlResults : clientFiltered;
+
+  /* Facets describe what is actually on screen, not the entire catalogue, so a
+     submitted query doesn't need the full product list just to fill the panel. */
+  const facetProducts = useMemo(() => baseFiltered.filter((p) => p.inStock), [baseFiltered]);
+
   const categoryOptions = useMemo(() => {
     const m = new Map<string, number>();
-    allProducts.forEach((p) => {
-      if (p.inStock) m.set(p.category, (m.get(p.category) || 0) + 1);
+    facetProducts.forEach((p) => {
+      m.set(p.category, (m.get(p.category) || 0) + 1);
     });
     return [...m.entries()].map(([name, count]) => ({ name, count })).sort((a, b) => a.name.localeCompare(b.name));
-  }, [allProducts]);
+  }, [facetProducts]);
 
   const brandOptions = useMemo(() => {
     const m = new Map<string, number>();
-    allProducts.forEach((p) => {
-      if (p.inStock && p.brand) m.set(p.brand, (m.get(p.brand) || 0) + 1);
+    facetProducts.forEach((p) => {
+      if (p.brand) m.set(p.brand, (m.get(p.brand) || 0) + 1);
     });
     return [...m.entries()].map(([name, count]) => ({ name, count })).sort((a, b) => a.name.localeCompare(b.name));
-  }, [allProducts]);
+  }, [facetProducts]);
 
   const priceBounds = useMemo(() => {
     let min = Infinity;
     let max = -Infinity;
-    allProducts.forEach((p) => {
-      if (p.inStock) {
-        if (p.price < min) min = p.price;
-        if (p.price > max) max = p.price;
-      }
+    facetProducts.forEach((p) => {
+      if (p.price < min) min = p.price;
+      if (p.price > max) max = p.price;
     });
     if (!isFinite(min)) return { min: 0, max: 1 };
     return { min: Math.floor(min), max: Math.ceil(max) };
-  }, [allProducts]);
+  }, [facetProducts]);
 
   const activeFilterCount = countActiveFilters(filters);
 
@@ -951,19 +985,13 @@ function SearchContent() {
     };
   }, [filtersOpen]);
 
-  const clientFiltered = useMemo(() => rankByQuery(allProducts.filter((p) => p.inStock), activeQuery), [allProducts, activeQuery]);
-
-  /* Prefer ranked API results, but only when they belong to the query currently
-     shown. Until then (or if the API is down) the instant client ranking stands. */
-  const baseFiltered = mlQuery === activeQuery.trim() && mlResults ? mlResults : clientFiltered;
-
   const filtered = useMemo(() => applyFilters(baseFiltered, filters), [baseFiltered, filters]);
 
   const visible = useMemo(() => filtered.slice(0, visibleCount), [filtered, visibleCount]);
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
-    setVisibleCount(48);
+    setVisibleCount(24);
   }, [activeQuery, filters]);
 
   /* Progressive render: grow the visible slice as the sentinel scrolls in */
@@ -972,7 +1000,7 @@ function SearchContent() {
     if (!el || filtered.length <= visibleCount) return;
     const io = new IntersectionObserver(
       (entries) => {
-        if (entries[0]?.isIntersecting) setVisibleCount((c) => Math.min(c + 48, filtered.length));
+        if (entries[0]?.isIntersecting) setVisibleCount((c) => Math.min(c + 24, filtered.length));
       },
       { rootMargin: "800px" }
     );

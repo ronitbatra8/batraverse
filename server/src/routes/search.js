@@ -12,6 +12,12 @@ const RRF_K = 60;
 const KEYWORD_TAKE = 100;
 const REC_MIN = 4; // below this the shelf falls back to popular products
 
+/* Tiny in-memory response cache. Search is public, so identical queries can
+   share a result for the same 60s window we already advertise to browsers. */
+const SEARCH_CACHE = new Map();
+const SEARCH_CACHE_TTL_MS = 60_000;
+const SEARCH_CACHE_MAX = 200;
+
 const SEARCH_SELECT = {
   ...SLIM_SELECT,
   description: true,
@@ -136,6 +142,28 @@ async function semanticSearch(query) {
   }
 }
 
+function searchCacheKey(q, top) {
+  return `${q.trim().toLowerCase()}\u0000${top}`;
+}
+
+function readSearchCache(key) {
+  const hit = SEARCH_CACHE.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > SEARCH_CACHE_TTL_MS) {
+    SEARCH_CACHE.delete(key);
+    return null;
+  }
+  return hit.payload;
+}
+
+function writeSearchCache(key, payload) {
+  if (SEARCH_CACHE.size >= SEARCH_CACHE_MAX) {
+    const oldest = SEARCH_CACHE.keys().next().value;
+    if (oldest !== undefined) SEARCH_CACHE.delete(oldest);
+  }
+  SEARCH_CACHE.set(key, { at: Date.now(), payload });
+}
+
 router.get("/", async (req, res) => {
   try {
     const q = String(req.query.q || "").trim();
@@ -144,6 +172,12 @@ router.get("/", async (req, res) => {
     const toks = tokenize(q);
     const expanded = expandTokens(toks);
     const top = Math.min(Number(req.query.top) || 40, 100);
+    const cacheKey = searchCacheKey(q, top);
+    const cached = readSearchCache(cacheKey);
+    if (cached) {
+      res.set("Cache-Control", "public, max-age=60");
+      return res.json(cached);
+    }
 
     const products = await prisma.product.findMany({
       where: { ...PUBLIC_WHERE, inStock: true },
@@ -163,6 +197,17 @@ router.get("/", async (req, res) => {
       )
       .slice(0, KEYWORD_TAKE)
       .map((r) => r.item);
+
+    res.set("Cache-Control", "public, max-age=60");
+
+    /* The ML step only adds neighbours when keyword results are sparse. When
+       they aren't, the old code still waited for ML and then ignored it — that
+       wait was the main source of the search page feeling slow. */
+    if (q.length < 3 || keyword.length >= 8) {
+      const payload = { products: keyword.slice(0, top), engine: "keyword", count: keyword.length };
+      writeSearchCache(cacheKey, payload);
+      return res.json(payload);
+    }
 
     const semanticHits = await semanticSearch(q);
     let engine = "keyword";
@@ -184,17 +229,18 @@ router.get("/", async (req, res) => {
         const semanticOnly = semantic.filter((s) => !keywordIds.has(s.id));
         /* Precision first: keyword hits always lead. Semantic neighbours only
            fill gaps up to a small cap, so an unknown/typo query shows its few
-           closest matches instead of dumping the whole catalogue. Very short
-           queries (1–2 chars) and strong keyword matches get no filler. */
-        const fillCap = q.length < 3 || keyword.length >= 8 ? 0 : 8 - keyword.length;
+           closest matches instead of dumping the whole catalogue. */
+        const fillCap = Math.max(0, 8 - keyword.length);
         const merged = [...keyword, ...semanticOnly.slice(0, fillCap)].slice(0, top);
-        res.set("Cache-Control", "public, max-age=60");
-        return res.json({ products: merged, engine, count: merged.length });
+        const payload = { products: merged, engine, count: merged.length };
+        writeSearchCache(cacheKey, payload);
+        return res.json(payload);
       }
     }
 
-    res.set("Cache-Control", "public, max-age=60");
-    res.json({ products: keyword.slice(0, top), engine, count: keyword.length });
+    const payload = { products: keyword.slice(0, top), engine, count: keyword.length };
+    writeSearchCache(cacheKey, payload);
+    res.json(payload);
   } catch (err) {
     res.status(500).json({ error: safeErrorMessage(err) });
   }

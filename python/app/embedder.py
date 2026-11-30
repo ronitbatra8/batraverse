@@ -21,3 +21,9 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
         show_progress_bar=False,
     )
     return vecs.tolist()
+
+
+@lru_cache(maxsize=512)
+def embed_one(text: str) -> list[float]:
+    """Cache single-query/term embeddings; searches repeat the same words often."""
+    return embed_texts([text])[0]

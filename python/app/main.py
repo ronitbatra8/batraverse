@@ -10,7 +10,7 @@ from fastapi import FastAPI
 
 from .config import TOP_K
 from .db import get_pool
-from .embedder import embed_texts, get_model
+from .embedder import embed_one, embed_texts, get_model
 from .schemas import RecommendReq, RelatedReq, SearchReq
 from .vectors import VectorStore
 
@@ -44,8 +44,7 @@ def health():
 
 @app.post("/search")
 def search(body: SearchReq):
-    emb = embed_texts([body.query])
-    hits = store.top_k(emb[0], k=min(body.top_k or TOP_K, 200))
+    hits = store.top_k(embed_one(body.query), k=min(body.top_k or TOP_K, 200))
     return {"query": body.query, "results": hits}
 
 
@@ -67,13 +66,13 @@ def recommend(body: RecommendReq):
     parts: list[tuple[np.ndarray, float]] = []
 
     if body.query and body.query.strip():
-        parts.append((np.asarray(embed_texts([body.query.strip()])[0], dtype=np.float32), W_QUERY))
+        parts.append((np.asarray(embed_one(body.query.strip()), dtype=np.float32), W_QUERY))
 
     for term in body.search_terms[:8]:
         term = str(term).strip()
         if not term:
             continue
-        parts.append((np.asarray(embed_texts([term])[0], dtype=np.float32), W_TERM))
+        parts.append((np.asarray(embed_one(term), dtype=np.float32), W_TERM))
 
     for i, pid in enumerate(body.viewed_ids[:16]):
         vec = store.embedding_of(pid)
