@@ -236,6 +236,7 @@ const SEARCH_SYNONYMS: Record<string, string[]> = {
   phone: ["mobile", "smartphone"],
   mobile: ["phone", "smartphone"],
   smartphone: ["phone", "mobile"],
+  iphone: ["phone", "mobile", "smartphone"],
   laptop: ["notebook", "computer"],
   computer: ["laptop", "pc"],
   pc: ["computer", "laptop"],
@@ -253,19 +254,48 @@ const SEARCH_SYNONYMS: Record<string, string[]> = {
   headphones: ["earphones", "headset"],
   shirt: ["tshirt", "t-shirt"],
   tshirt: ["shirt", "t-shirt"],
+  "t-shirt": ["tshirt", "shirt"],
   bag: ["backpack", "handbag"],
   backpack: ["bag"],
   ac: ["airconditioner"],
   airconditioner: ["ac"],
 };
 
-function tokenizeQuery(q: string): string[] {
+/* Companions/accessories scored behind the exact matches — mirrors the API so
+   the instant fallback ranking and the server agree on what "related" means. */
+const SEARCH_RELATED: Record<string, string[]> = {
+  iphone: ["case", "cover", "lens", "protector", "tempered", "glass", "charger", "cable", "adapter", "earbuds", "headphones", "powerbank", "holder", "stand", "tripod", "screen"],
+  phone: ["case", "cover", "lens", "protector", "tempered", "glass", "charger", "cable", "adapter", "earbuds", "headphones", "powerbank", "holder", "stand", "tripod", "screen"],
+  mobile: ["case", "cover", "lens", "protector", "tempered", "glass", "charger", "cable", "adapter", "earbuds", "headphones", "powerbank", "holder", "stand", "tripod", "screen"],
+  smartphone: ["case", "cover", "lens", "protector", "tempered", "glass", "charger", "cable", "adapter", "earbuds", "headphones", "powerbank", "holder", "stand", "tripod", "screen"],
+  laptop: ["sleeve", "bag", "charger", "adapter", "mouse", "keyboard", "stand", "dock", "hub", "cooling"],
+  camera: ["lens", "tripod", "bag", "memory", "card", "battery", "strap", "flash"],
+  watch: ["strap", "band", "charger", "case", "protector"],
+  tv: ["mount", "stand", "remote", "cable", "hdmi"],
+  headphones: ["case", "cover", "earpads", "cable", "adapter"],
+  earbuds: ["case", "cover", "earpads", "cable", "adapter"],
+  shoes: ["socks", "laces", "cleaner", "insoles"],
+};
+
+/* Collapse spaced spellings so "i phone" doesn't tokenize to ["i", "phone"]
+   and let the single letter "i" match nearly everything. */
+function normalizeQuery(q: string): string {
   return q
     .toLowerCase()
     .normalize("NFKD")
     .replace(/[\u0300-\u036f]/g, "")
-    .split(/[^a-z0-9]+/)
-    .filter(Boolean);
+    .replace(/\bi\s*phone\b/g, "iphone")
+    .replace(/\bone\s*plus\b/g, "oneplus")
+    .replace(/\bair\s*pods\b/g, "airpods")
+    .replace(/\bt\s*shirt\b/g, "tshirt")
+    .trim();
+}
+
+function tokenizeQuery(q: string): string[] {
+  const tokens = normalizeQuery(q).split(/[^a-z0-9]+/).filter(Boolean);
+  if (tokens.length <= 1) return tokens;
+  const filtered = tokens.filter((t) => t.length > 1 || /^\d+$/.test(t));
+  return filtered.length > 0 ? filtered : tokens;
 }
 
 function fieldScore(field: string, tok: string): number {
@@ -294,9 +324,10 @@ function rankByQuery(items: UnifiedProduct[], query: string): UnifiedProduct[] {
       if (!toks.includes(s)) expanded.push({ token: s, weight: 0.45 });
     }
   }
-  const compactQuery = query.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const normalized = normalizeQuery(query);
+  const compactQuery = normalized.replace(/[^a-z0-9]/g, "");
 
-  return items
+  const exact = items
     .map((p) => {
       let score = 0;
       for (const { token, weight } of expanded) {
@@ -313,6 +344,44 @@ function rankByQuery(items: UnifiedProduct[], query: string): UnifiedProduct[] {
     .filter((e) => e.score > 0)
     .sort((a, b) => b.score - a.score || b.p.rating - a.p.rating || b.p.reviews - a.p.reviews)
     .map((e) => e.p);
+
+  const relatedTerms = new Set<string>();
+  for (const t of toks) {
+    for (const term of SEARCH_RELATED[t] || []) relatedTerms.add(term);
+    for (const syn of SEARCH_SYNONYMS[t] || []) {
+      for (const term of SEARCH_RELATED[syn] || []) relatedTerms.add(term);
+    }
+  }
+
+  const anchorCats = new Set(exact.slice(0, 5).map((p) => p.category.toLowerCase()));
+  const anchorSubs = new Set(exact.slice(0, 5).map((p) => p.sub.toLowerCase()));
+  const exactIds = new Set(exact.map((p) => p.id));
+
+  const related = items
+    .filter((p) => !exactIds.has(p.id))
+    .map((p) => {
+      const sub = p.sub.toLowerCase();
+      const cat = p.category.toLowerCase();
+      const sameSub = anchorSubs.has(sub);
+      const sameCat = anchorCats.has(cat);
+      let score = 0;
+      for (const term of relatedTerms) {
+        const hit =
+          fieldScore(p.name, term) * 1.8 +
+          fieldScore(p.sub, term) * 1.1 +
+          fieldScore(p.brand, term) * 0.8;
+        if (hit > 0 && (sameSub || sameCat || term.length >= 5)) score += hit;
+      }
+      if (sameSub) score += 7;
+      else if (sameCat) score += 3.5;
+      if (score > 0) score += Math.min(p.rating * 0.15, 0.9);
+      return { p, score };
+    })
+    .filter((e) => e.score > 0)
+    .sort((a, b) => b.score - a.score || b.p.rating - a.p.rating || b.p.reviews - a.p.reviews)
+    .map((e) => e.p);
+
+  return [...exact, ...related];
 }
 
 function applyFilters(items: UnifiedProduct[], f: FilterState): UnifiedProduct[] {
@@ -832,7 +901,7 @@ function SearchContent() {
     const seq = ++searchSeq.current;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 4000);
-    fetch(`${API_BASE}/search?q=${encodeURIComponent(q)}`, {
+    fetch(`${API_BASE}/search?q=${encodeURIComponent(q)}&top=100`, {
       headers: { "ngrok-skip-browser-warning": "true" },
       signal: ctrl.signal,
     })

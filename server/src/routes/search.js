@@ -9,7 +9,10 @@ const router = express.Router();
 const ML_URL = process.env.ML_URL || "http://localhost:8000";
 const ML_TIMEOUT_MS = Number(process.env.ML_TIMEOUT_MS || 1500);
 const RRF_K = 60;
-const KEYWORD_TAKE = 100;
+const KEYWORD_TAKE = 200;
+const RELATED_TAKE = 200;
+const DEFAULT_TOP = 100;
+const MAX_TOP = 500;
 const REC_MIN = 4; // below this the shelf falls back to popular products
 
 /* Tiny in-memory response cache. Search is public, so identical queries can
@@ -23,13 +26,27 @@ const SEARCH_SELECT = {
   description: true,
 };
 
-function tokenize(q) {
+/* Collapse common spaced spellings before scoring. Without this, "i phone"
+   splits into ["i", "phone"] and the one-letter "i" matches nearly every
+   product by substring. */
+function normalizeQuery(q) {
   return String(q || "")
     .toLowerCase()
     .normalize("NFKD")
     .replace(/[\u0300-\u036f]/g, "")
-    .split(/[^a-z0-9]+/)
-    .filter(Boolean);
+    .replace(/\bi\s*phone\b/g, "iphone")
+    .replace(/\bone\s*plus\b/g, "oneplus")
+    .replace(/\bair\s*pods\b/g, "airpods")
+    .replace(/\bt\s*shirt\b/g, "tshirt")
+    .trim();
+}
+
+function tokenize(q) {
+  const tokens = normalizeQuery(q).split(/[^a-z0-9]+/).filter(Boolean);
+  if (tokens.length <= 1) return tokens;
+  /* A stray single letter ("i phone", "t shirt") adds noise, not relevance. */
+  const filtered = tokens.filter((t) => t.length > 1 || /^\d+$/.test(t));
+  return filtered.length > 0 ? filtered : tokens;
 }
 
 /* Small synonym table so natural-language queries still hit typed catalogue
@@ -58,11 +75,32 @@ const SYNONYMS = {
   shirt: ["tshirt", "t-shirt", "top"],
   tshirt: ["shirt", "t-shirt"],
   "t-shirt": ["tshirt", "shirt"],
+  iphone: ["phone", "mobile", "smartphone", "cellphone"],
   bag: ["backpack", "handbag"],
   backpack: ["bag"],
   ac: ["airconditioner", "air-conditioner"],
   airconditioner: ["ac"],
 };
+
+/* Accessories and companion products that should appear after the exact
+   product matches. These are scored separately and at a lower weight so a
+   phone still ranks above its case, charger, or lens. */
+const RELATED_TERMS = {
+  iphone: ["case", "cover", "lens", "protector", "tempered", "glass", "charger", "cable", "adapter", "earbuds", "headphones", "powerbank", "holder", "stand", "tripod", "screen"],
+  phone: ["case", "cover", "lens", "protector", "tempered", "glass", "charger", "cable", "adapter", "earbuds", "headphones", "powerbank", "holder", "stand", "tripod", "screen"],
+  mobile: ["case", "cover", "lens", "protector", "tempered", "glass", "charger", "cable", "adapter", "earbuds", "headphones", "powerbank", "holder", "stand", "tripod", "screen"],
+  smartphone: ["case", "cover", "lens", "protector", "tempered", "glass", "charger", "cable", "adapter", "earbuds", "headphones", "powerbank", "holder", "stand", "tripod", "screen"],
+  cellphone: ["case", "cover", "lens", "protector", "tempered", "glass", "charger", "cable", "adapter", "earbuds", "headphones", "powerbank", "holder", "stand", "tripod", "screen"],
+  laptop: ["sleeve", "bag", "charger", "adapter", "mouse", "keyboard", "stand", "dock", "hub", "cooling"],
+  camera: ["lens", "tripod", "bag", "memory", "card", "battery", "strap", "flash"],
+  watch: ["strap", "band", "charger", "case", "protector"],
+  tv: ["mount", "stand", "remote", "cable", "hdmi"],
+  headphones: ["case", "cover", "earpads", "cable", "adapter"],
+  earbuds: ["case", "cover", "earpads", "cable", "adapter"],
+  shoes: ["socks", "laces", "cleaner", "insoles"],
+};
+
+const ACCESSORY_HINTS = /(case|cover|lens|protect|temper|glass|charger|cable|adapter|earbud|headphone|speaker|power.?bank|holder|stand|mount|tripod|strap|band|sleeve|bag|keyboard|mouse|dock|hub)/i;
 
 /* Position-aware field relevance: exact word > word prefix > string prefix >
    compact substring > loose substring. Prefix matching is what makes live
@@ -94,6 +132,58 @@ function expandTokens(toks) {
     }
   }
   return out;
+}
+
+/* Collect the words that describe companions/accessories of the query. The
+   query's own tokens are expanded through the synonym table too, so "mobile"
+   surfaces the same case/charger/lens set as "phone". */
+function relatedTermsFor(toks) {
+  const terms = new Set();
+  for (const t of toks) {
+    for (const term of RELATED_TERMS[t] || []) terms.add(term);
+    for (const syn of SYNONYMS[t] || []) {
+      for (const term of RELATED_TERMS[syn] || []) terms.add(term);
+    }
+  }
+  return terms;
+}
+
+/* Related scoring is deliberately separate from keyword scoring: it only runs
+   for products the exact query did not already match, and it rewards items in
+   the same category/sub-category as the anchor (e.g. other tech when the query
+   is a phone) plus explicit accessory words. This keeps exact products first
+   while still filling the grid with covers, chargers, lenses and companions. */
+function relatedScore(p, terms, anchorCats, anchorSubs) {
+  const name = p.name || "";
+  const brand = p.brand || "";
+  const cat = String(p.category || "").toLowerCase();
+  const sub = String(p.subCategory || "").toLowerCase();
+  const desc = p.description || "";
+  let score = 0;
+
+  const sameSub = anchorSubs.has(sub);
+  const sameCat = anchorCats.has(cat);
+  for (const term of terms) {
+    const hit =
+      fieldScore(name, term) * 1.8 +
+      fieldScore(sub, term) * 1.1 +
+      fieldScore(brand, term) * 0.8 +
+      fieldScore(desc, term) * 0.35;
+    /* Generic words like "case" or "bag" should only attach to products in the
+       same category/sub-category; otherwise a phone case shows up for a watch
+       search. Specific terms (charger, protector, ...) may cross categories. */
+    if (hit > 0 && (sameSub || sameCat || term.length >= 5)) score += hit;
+  }
+
+  if (sameSub) score += 7;
+  else if (sameCat) score += 3.5;
+
+  if (score > 0) {
+    /* A little rating nudge keeps good accessories ahead of poor ones without
+       ever letting them outrank the real keyword matches. */
+    score += Math.min((Number(p.rating) || 0) * 0.15, 0.9);
+  }
+  return score;
 }
 
 function keywordScore(p, expanded, phrase) {
@@ -171,7 +261,7 @@ router.get("/", async (req, res) => {
 
     const toks = tokenize(q);
     const expanded = expandTokens(toks);
-    const top = Math.min(Number(req.query.top) || 40, 100);
+    const top = Math.min(Number(req.query.top) || DEFAULT_TOP, MAX_TOP);
     const cacheKey = searchCacheKey(q, top);
     const cached = readSearchCache(cacheKey);
     if (cached) {
@@ -186,7 +276,7 @@ router.get("/", async (req, res) => {
 
     if (toks.length === 0) return res.json({ products: [], engine: "keyword", count: 0 });
 
-    const keyword = products
+    const keywordScored = products
       .map((p) => ({ item: p, score: keywordScore(p, expanded, q) }))
       .filter((r) => r.score > 0)
       .sort(
@@ -194,17 +284,45 @@ router.get("/", async (req, res) => {
           b.score - a.score ||
           (b.item.rating || 0) - (a.item.rating || 0) ||
           (b.item.reviewCount || 0) - (a.item.reviewCount || 0)
-      )
-      .slice(0, KEYWORD_TAKE)
-      .map((r) => r.item);
+      );
+
+    const keyword = keywordScored.slice(0, KEYWORD_TAKE).map((r) => r.item);
+
+    /* Anchors come from the strongest exact matches: their category and
+       sub-category define what a "related" item is. */
+    const anchorCats = new Set();
+    const anchorSubs = new Set();
+    for (const p of keywordScored.slice(0, 5)) {
+      if (p.item.category) anchorCats.add(String(p.item.category).toLowerCase());
+      if (p.item.subCategory) anchorSubs.add(String(p.item.subCategory).toLowerCase());
+    }
+
+    const relatedTerms = relatedTermsFor(toks);
+    const keywordIds = new Set(keyword.map((p) => p.id));
+    const related =
+      relatedTerms.size > 0 || anchorCats.size > 0
+        ? products
+            .filter((p) => !keywordIds.has(p.id))
+            .map((p) => ({ item: p, score: relatedScore(p, relatedTerms, anchorCats, anchorSubs) }))
+            .filter((r) => r.score > 0)
+            .sort(
+              (a, b) =>
+                b.score - a.score ||
+                (b.item.rating || 0) - (a.item.rating || 0) ||
+                (b.item.reviewCount || 0) - (a.item.reviewCount || 0)
+            )
+            .slice(0, RELATED_TAKE)
+            .map((r) => r.item)
+        : [];
+
+    /* Exact matches always lead; related items extend the list behind them. */
+    const merged = [...keyword, ...related];
 
     res.set("Cache-Control", "public, max-age=60");
 
-    /* The ML step only adds neighbours when keyword results are sparse. When
-       they aren't, the old code still waited for ML and then ignored it — that
-       wait was the main source of the search page feeling slow. */
-    if (q.length < 3 || keyword.length >= 8) {
-      const payload = { products: keyword.slice(0, top), engine: "keyword", count: keyword.length };
+    /* The ML step only adds neighbours when the merged list is sparse. */
+    if (q.length < 3 || merged.length >= 8) {
+      const payload = { products: merged.slice(0, top), engine: "keyword", count: merged.length };
       writeSearchCache(cacheKey, payload);
       return res.json(payload);
     }
@@ -225,20 +343,19 @@ router.get("/", async (req, res) => {
         .slice(0, RRF_K);
       if (semantic.length > 0) {
         engine = "hybrid";
-        const keywordIds = new Set(keyword.map((k) => k.id));
-        const semanticOnly = semantic.filter((s) => !keywordIds.has(s.id));
-        /* Precision first: keyword hits always lead. Semantic neighbours only
-           fill gaps up to a small cap, so an unknown/typo query shows its few
-           closest matches instead of dumping the whole catalogue. */
-        const fillCap = Math.max(0, 8 - keyword.length);
-        const merged = [...keyword, ...semanticOnly.slice(0, fillCap)].slice(0, top);
-        const payload = { products: merged, engine, count: merged.length };
+        const mergedIds = new Set(merged.map((k) => k.id));
+        const semanticOnly = semantic.filter((s) => !mergedIds.has(s.id));
+        /* Precision first: keyword + related hits always lead. Semantic
+           neighbours only fill gaps up to a small cap. */
+        const fillCap = Math.max(0, 8 - merged.length);
+        const withSemantic = [...merged, ...semanticOnly.slice(0, fillCap)].slice(0, top);
+        const payload = { products: withSemantic, engine, count: withSemantic.length };
         writeSearchCache(cacheKey, payload);
         return res.json(payload);
       }
     }
 
-    const payload = { products: keyword.slice(0, top), engine, count: keyword.length };
+    const payload = { products: merged.slice(0, top), engine, count: merged.length };
     writeSearchCache(cacheKey, payload);
     res.json(payload);
   } catch (err) {
